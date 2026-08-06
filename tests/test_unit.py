@@ -29,6 +29,7 @@ import json
 import os
 import sys
 import unittest
+import uuid
 
 # Add skills/_common to path so we can import the shared module
 _COMMON_DIR = os.path.join(os.path.dirname(__file__), "..", "skills", "_common")
@@ -529,6 +530,89 @@ class TestCallSiteWiring(unittest.TestCase):
                                wait=10, relay="agent1qrelay")
         self.assertEqual(result["status"], "timeout")
         self.assertTrue(result["acknowledged"])
+
+    # -- the three filters on the chat poll loop, pinned one at a time -------
+    #
+    # test_timeout_diagnostics_exclude_earlier_runs already fails if all three
+    # are dropped at once, but it still passes if any one of them survives, so
+    # on its own it does not pin any individual filter. Each test below fails
+    # if exactly one argument is deleted from the extract_results() call in the
+    # poll loop, and passes otherwise.
+
+    @staticmethod
+    def _logs_appearing_after_upload(entry):
+        """A buffer that gains `entry` only once the relay code is uploaded.
+
+        The watermark is taken before the upload, so an entry added afterwards
+        is genuinely newer than it -- which is what makes these tests exercise
+        the run_id and sender filters rather than the timestamp one.
+        """
+        baseline = {"log_entry": "CHAT_STATUS:sent",
+                    "log_timestamp": "2026-08-04T10:59:00"}
+
+        def logs(seen):
+            if "run_id" not in seen:
+                return [baseline]
+            return [baseline, entry(seen)]
+
+        return logs
+
+    def test_chat_poll_rejects_a_reply_from_an_agent_we_did_not_ask(self):
+        """Right run, right window, wrong agent -- this is #41's actual harm.
+
+        Fails if `expected_sender=target` is dropped from the poll loop.
+        """
+        chat = _load_script_module("agentverse-chat", "agentverse_chat.py")
+        _stub_network(chat, self._logs_appearing_after_upload(
+            lambda seen: {
+                "log_entry": _result_line(seen["run_id"], OTHER_AGENT,
+                                          {"type": "text", "text": "not from your target"}),
+                "log_timestamp": "2026-08-04T11:00:05",
+            }))
+        result = chat.run_chat(target=TARGET_AGENT, message="Hello",
+                               wait=10, relay="agent1qrelay")
+        self.assertEqual(result["status"], "timeout")
+        self.assertNotIn("responses", result)
+
+    def test_chat_poll_rejects_a_result_tagged_with_another_run(self):
+        """Right agent, right window, wrong invocation.
+
+        Reachable whenever a relay is shared: a concurrent run's reply lands
+        inside our window and comes from the agent we asked. Fails if
+        `run_id=run_id` is dropped from the poll loop.
+        """
+        chat = _load_script_module("agentverse-chat", "agentverse_chat.py")
+        _stub_network(chat, self._logs_appearing_after_upload(
+            lambda seen: {
+                "log_entry": _result_line(PRIOR_RUN, TARGET_AGENT,
+                                          {"type": "text", "text": "someone else's answer"}),
+                "log_timestamp": "2026-08-04T11:00:05",
+            }))
+        result = chat.run_chat(target=TARGET_AGENT, message="Hello",
+                               wait=10, relay="agent1qrelay")
+        self.assertEqual(result["status"], "timeout")
+        self.assertNotIn("responses", result)
+
+    def test_chat_poll_rejects_a_result_predating_the_watermark(self):
+        """Right agent, right run id, but already in the buffer before we ran.
+
+        Run ids are 8 hex characters, so this is the collision case the PR
+        notes: the timestamp watermark is the guard that still holds when the
+        id does not. Fails if `since=since` is dropped from the poll loop.
+        """
+        chat = _load_script_module("agentverse-chat", "agentverse_chat.py")
+        # Pin the run id so a pre-existing entry can carry the same one.
+        chat.uuid4 = lambda: uuid.UUID(THIS_RUN + "-0000-4000-8000-000000000000")
+        logs = [{
+            "log_entry": _result_line(THIS_RUN, TARGET_AGENT,
+                                      {"type": "text", "text": "left over from a colliding run"}),
+            "log_timestamp": "2026-08-02T09:15:04",
+        }]
+        _stub_network(chat, logs)
+        result = chat.run_chat(target=TARGET_AGENT, message="Hello",
+                               wait=10, relay="agent1qrelay")
+        self.assertEqual(result["status"], "timeout")
+        self.assertNotIn("responses", result)
 
     def test_prior_run_ack_is_not_reported_as_ours(self):
         chat = _load_script_module("agentverse-chat", "agentverse_chat.py")
